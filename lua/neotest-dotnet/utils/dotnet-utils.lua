@@ -5,46 +5,64 @@ local logger = require("neotest.logging")
 
 local DotNetUtils = {}
 
-function DotNetUtils.get_test_full_names(project_path)
-  vim.g.neotest_dotnet_test_full_names_cache = vim.g.neotest_dotnet_test_full_names_cache or {}
-  local cache = vim.g.neotest_dotnet_test_full_names_cache or {}
+--- Cache of completed `dotnet test -t` results, keyed by project path.
+--- Each entry is { result_code = number|nil, output = string[]|string }.
+--- Results are kept persistently so concurrent discovery waves reuse them
+--- instead of re-running `dotnet test -t` (and MSBuild) for every wave.
+local completed_cache = {}
+--- Futures for in-flight `dotnet test -t` runs, keyed by project path.
+--- Used to deduplicate concurrent discovery waves for the same project.
+local in_flight_cache = {}
 
-  if cache[project_path] then
+--- Clear the cached test full names for a project (or all projects if nil).
+--- Call this when source files change so the cache is refreshed.
+function DotNetUtils.clear_test_full_names_cache(project_path)
+  if project_path then
+    completed_cache[project_path] = nil
+    in_flight_cache[project_path] = nil
+  else
+    completed_cache = {}
+    in_flight_cache = {}
+  end
+end
+
+function DotNetUtils.get_test_full_names(project_path)
+  -- 1. Return the completed result immediately if already cached.
+  if completed_cache[project_path] then
+    local cached = completed_cache[project_path]
     return {
       is_complete = function()
-        return cache[project_path].result_code ~= nil
+        return true
       end,
       result = function()
-        logger.debug(
-          "neotest-dotnet: dotnet test already running for "
-            .. project_path
-            .. ". Awaiting results:"
-        )
-        cache[project_path].finish_future:wait()
-        local output = nio.fn.readfile(cache[project_path].stream_path)
-
-        logger.debug(output)
-        return {
-          result_code = cache[project_path].result_code,
-          output = output,
-        }
+        return cached
       end,
     }
   end
+
+  -- 2. Deduplicate concurrent discovery waves for the same project.
+  if in_flight_cache[project_path] then
+    local fut = in_flight_cache[project_path]
+    return {
+      is_complete = function()
+        return fut.is_set()
+      end,
+      result = function()
+        fut.wait()
+        return completed_cache[project_path]
+      end,
+    }
+  end
+
+  -- 3. No cache hit: run `dotnet test -t`.
+  local fut = async.control.future()
+  in_flight_cache[project_path] = fut
 
   local finish_future = async.control.future()
   local stream_path = vim.fn.tempname()
   local result_code
 
   logger.debug("neotest-dotnet: Running dotnet test for " .. project_path .. " as no cache found.")
-  local cached_project = {
-    stream_path = stream_path,
-    finish_future = finish_future,
-    result_code = result_code,
-  }
-
-  cache[project_path] = cached_project
-  vim.g.neotest_dotnet_test_full_names_cache = cache
 
   local data_accum = FanoutAccum(function(prev, new)
     if not prev then
@@ -108,13 +126,17 @@ function DotNetUtils.get_test_full_names(project_path)
       logger.debug("DotNetUtils.get_test_full_names output: ")
       logger.debug(output)
 
-      cache[project_path] = nil
-      vim.g.neotest_dotnet_test_full_names_cache = cache
-
-      return {
+      local result = {
         result_code = result_code,
         output = output,
       }
+
+      -- Cache the completed result persistently and signal any waiters.
+      completed_cache[project_path] = result
+      in_flight_cache[project_path] = nil
+      fut.set()
+
+      return result
     end,
   }
 end

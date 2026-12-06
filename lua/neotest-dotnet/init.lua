@@ -2,6 +2,7 @@ local lib = require("neotest.lib")
 local logger = require("neotest.logging")
 local FrameworkDiscovery = require("neotest-dotnet.framework-discovery")
 local build_spec_utils = require("neotest-dotnet.utils.build-spec-utils")
+local Tree = require("neotest.types").Tree
 
 local DotnetNeotestAdapter = { name = "neotest-dotnet" }
 local dap = { adapter_name = "netcoredbg" }
@@ -18,37 +19,42 @@ DotnetNeotestAdapter.root = function(path)
 end
 
 DotnetNeotestAdapter.is_test_file = function(file_path)
-  if vim.endswith(file_path, ".cs") or vim.endswith(file_path, ".fs") then
-    local content = lib.files.read(file_path)
+  if not (vim.endswith(file_path, ".cs") or vim.endswith(file_path, ".fs")) then
+    return false
+  end
+  local ok, content = pcall(lib.files.read, file_path)
+  if not ok or not content then
+    return true
+  end
+  -- Strip comments so attributes inside commented-out code do not trigger
+  -- detection (which would create empty nodes that fail parent dirs).
+  local stripped = content:gsub("/%*.-%*/", ""):gsub("//[^\r\n]*", "")
 
-    local found_derived_attribute
-    local found_standard_test_attribute
+  local found_derived_attribute
+  local found_standard_test_attribute
 
-    -- Combine all attribute list arrays into one
-    local all_attributes = FrameworkDiscovery.all_test_attributes
+  -- Combine all attribute list arrays into one
+  local all_attributes = FrameworkDiscovery.all_test_attributes
 
-    for _, test_attribute in ipairs(all_attributes) do
-      if string.find(content, "%[" .. test_attribute) then
-        found_standard_test_attribute = true
-        break
-      end
+  for _, test_attribute in ipairs(all_attributes) do
+    if stripped:find("%[" .. test_attribute) then
+      found_standard_test_attribute = true
+      break
     end
+  end
 
-    if custom_attribute_args then
-      for _, framework_attrs in pairs(custom_attribute_args) do
-        for _, value in ipairs(framework_attrs) do
-          if string.find(content, "%[" .. value) then
-            found_derived_attribute = true
-            break
-          end
+  if custom_attribute_args then
+    for _, framework_attrs in pairs(custom_attribute_args) do
+      for _, value in ipairs(framework_attrs) do
+        if stripped:find("%[" .. value) then
+          found_derived_attribute = true
+          break
         end
       end
     end
-
-    return found_standard_test_attribute or found_derived_attribute
-  else
-    return false
   end
+
+  return found_standard_test_attribute or found_derived_attribute
 end
 
 DotnetNeotestAdapter.filter_dir = function(name)
@@ -122,6 +128,72 @@ DotnetNeotestAdapter.discover_positions = function(path)
   logger.debug("neotest-dotnet: Post-processed Position Tree: ")
   logger.debug(modified_tree:to_list())
 
+  -- Preserve C# file-scoped namespaces (`namespace Foo.Bar;`), whose Treesitter
+  -- range ends on the declaration line so neotest drops them. Wrap the test
+  -- nodes under a synthetic namespace node so their IDs stay stable.
+  local ok, file_content = pcall(lib.files.read, path)
+  if ok and file_content then
+    local ns_name
+    for line in file_content:gmatch("[^\r\n]+") do
+      local matched = line:match("^%s*namespace%s+([%w_%.]+)%s*;")
+      if matched then
+        ns_name = matched
+        break
+      end
+    end
+
+    if ns_name then
+      local tree_list = modified_tree:to_list()
+      local first_child = tree_list[2]
+      if first_child and type(first_child) == "table" and first_child[1] and first_child[1].is_class then
+        local file_pos = tree_list[1]
+
+        local function prefix_ns(id, p, ns)
+          if not id or not vim.startswith(id, p .. "::") then
+            return id
+          end
+          local dotted_prefix = p .. "::" .. ns .. "::"
+          local colon_prefix = p .. "::" .. ns:gsub("%.", "::") .. "::"
+          if vim.startswith(id, dotted_prefix) or vim.startswith(id, colon_prefix) then
+            return id
+          end
+          return p .. "::" .. ns .. id:sub(#p + 1)
+        end
+
+        local function rewrite_tree_ids(list, p, ns)
+          for i, item in ipairs(list) do
+            if i == 1 and type(item) == "table" and item.id then
+              item.id = prefix_ns(item.id, p, ns)
+              if item.running_id then
+                item.running_id = prefix_ns(item.running_id, p, ns)
+              end
+            elseif type(item) == "table" then
+              rewrite_tree_ids(item, p, ns)
+            end
+          end
+        end
+
+        local ns_pos = {
+          type = "namespace",
+          framework = first_child[1].framework or "xunit",
+          is_class = false,
+          name = ns_name,
+          path = path,
+          id = path .. "::" .. ns_name,
+          range = file_pos.range,
+        }
+        local ns_subtree = { ns_pos }
+        for i = 2, #tree_list do
+          rewrite_tree_ids(tree_list[i], path, ns_name)
+          table.insert(ns_subtree, tree_list[i])
+        end
+        return Tree.from_list({ file_pos, ns_subtree }, function(pos)
+          return pos.id
+        end)
+      end
+    end
+  end
+
   return modified_tree
 end
 
@@ -167,8 +239,136 @@ DotnetNeotestAdapter.results = function(spec, _, tree)
   logger.debug(tree:to_list())
 
   local test_framework = FrameworkDiscovery.get_test_framework_utils_from_tree(tree)
-  local results = test_framework.generate_test_results(output_file, tree, spec.context.id)
 
+  -- xUnit: match TRX results by fully qualified name rather than substring on
+  -- the short method name, which breaks when a test is named e.g. `Test`.
+  if test_framework == require("neotest-dotnet.xunit") then
+    local TrxUtils = require("neotest-dotnet.utils.trx-utils")
+    local NodeTreeUtils = require("neotest-dotnet.utils.neotest-node-tree-utils")
+
+    local function as_list(val)
+      if not val then
+        return {}
+      end
+      if val[1] ~= nil then
+        return val
+      end
+      return { val }
+    end
+
+    local parsed_data = TrxUtils.parse_trx(output_file)
+    local test_results_node = parsed_data.TestRun and parsed_data.TestRun.Results
+    local test_defs_node = parsed_data.TestRun and parsed_data.TestRun.TestDefinitions
+
+    if not test_results_node or not test_results_node.UnitTestResult then
+      local run_outcome = {}
+      run_outcome[spec.context.id] = { status = "failed" }
+      return run_outcome
+    end
+
+    local test_results = as_list(test_results_node.UnitTestResult)
+    local test_defs = as_list(test_defs_node and test_defs_node.UnitTest)
+    local td_by_id = {}
+    for _, def in ipairs(test_defs) do
+      if def._attr and def._attr.id then
+        td_by_id[def._attr.id] = def
+      end
+    end
+
+    local test_nodes = NodeTreeUtils.get_test_nodes_data(tree)
+    local by_fqn_raw = {}
+    local by_fqn_base = {}
+    local by_display_name = {}
+    for _, node in ipairs(test_nodes) do
+      local nd = node:data()
+      local _, ext_end = nd.id:find("%.[cf]s::")
+      if ext_end then
+        local fqn_raw = nd.id:sub(ext_end + 1):gsub("::", ".")
+        local fqn_base = fqn_raw:gsub("%(.*$", "")
+        by_fqn_raw[fqn_raw] = nd
+        by_fqn_base[fqn_base] = by_fqn_base[fqn_base] or {}
+        table.insert(by_fqn_base[fqn_base], nd)
+      end
+      if nd.display_name then
+        by_display_name[nd.display_name] = nd
+      end
+    end
+
+    local outcome_mapper = {
+      Passed = "passed",
+      Failed = "failed",
+      Skipped = "skipped",
+      NotExecuted = "skipped",
+    }
+
+    local neotest_results = {}
+    for _, value in ipairs(test_results) do
+      if value._attr and value._attr.testName then
+        local qualified_test_name
+        local def = value._attr.testId and td_by_id[value._attr.testId]
+        if def and def._attr and def._attr.name then
+          local dot_index = def._attr.name:find("%.")
+          local bracket_index = def._attr.name:find("%(")
+          if dot_index ~= nil and (bracket_index == nil or dot_index < bracket_index) then
+            qualified_test_name = def._attr.name
+          elseif def.TestMethod and def.TestMethod._attr then
+            if bracket_index == nil then
+              qualified_test_name = def.TestMethod._attr.className .. "." .. def.TestMethod._attr.name
+            else
+              qualified_test_name = def.TestMethod._attr.className .. "." .. def._attr.name
+            end
+          end
+        end
+
+        local test_name = value._attr.testName
+        local base_qn = qualified_test_name and qualified_test_name:gsub("%(.*$", "")
+        local base_tn = test_name:gsub("%(.*$", "")
+
+        local matched_list
+        local exact = (qualified_test_name and by_fqn_raw[qualified_test_name])
+          or by_fqn_raw[test_name]
+          or by_display_name[test_name]
+        if exact then
+          matched_list = { exact }
+        else
+          matched_list = (base_qn and by_fqn_base[base_qn]) or by_fqn_base[base_tn]
+        end
+
+        if matched_list then
+          local outcome = outcome_mapper[value._attr.outcome] or "failed"
+          local error_info
+          if value.Output and value.Output.ErrorInfo and outcome == "failed" then
+            local stack_trace = value.Output.ErrorInfo.StackTrace or ""
+            error_info = (value.Output.ErrorInfo.Message or "") .. "\n" .. stack_trace
+          end
+
+          for _, node_data in ipairs(matched_list) do
+            neotest_results[node_data.id] = neotest_results[node_data.id]
+              or {
+                status = outcome,
+                short = (node_data.full_name or node_data.name) .. ":" .. outcome,
+                errors = {},
+              }
+
+            if outcome == "failed" then
+              neotest_results[node_data.id].status = "failed"
+              neotest_results[node_data.id].short = (node_data.full_name or node_data.name) .. ":failed"
+            end
+            if error_info then
+              table.insert(neotest_results[node_data.id].errors, {
+                message = test_name .. ": " .. error_info,
+              })
+              neotest_results[node_data.id].status = "failed"
+            end
+          end
+        end
+      end
+    end
+
+    return neotest_results
+  end
+
+  local results = test_framework.generate_test_results(output_file, tree, spec.context.id)
   return results
 end
 
